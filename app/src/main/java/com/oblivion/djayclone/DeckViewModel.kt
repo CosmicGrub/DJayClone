@@ -499,6 +499,37 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         _state.value = _state.value.copy(hotCues = resized)
     }
 
+    /**
+     * Applies tempo, key and Auto Gain once measured (and again, harmlessly, with the final
+     * result). Ignored if another track has been loaded since. The library's BPM/key/gain cache
+     * is filled here, from the analysis that already runs on every load - deliberately not a
+     * proactive full-library scan (real battery/thermal/IO spike over hundreds of files).
+     */
+    private fun applyAnalysisHead(uri: Uri, bpm: Float?, key: String?, autoGain: Float?) {
+        if (_state.value.uri != uri) return
+        val cache = TrackCacheRepository.get(getApplication())
+        _state.value = _state.value.copy(
+            analyzedBpm = bpm,
+            // A hand-corrected BPM wins over the analyser (and is what the library shows).
+            bpm = _state.value.userBpm ?: bpm,
+            key = key,
+        )
+        _state.value.bpm?.let { cache.setCachedBpm(TrackId.from(uri), it) }
+        if (key != null) cache.setCachedKey(TrackId.from(uri), key)
+        // Auto Gain is applied as a TRIM, never to the GAIN slider (it is the DJ's own control and
+        // must not move on its own); the measurement is always cached, applied only if enabled.
+        if (autoGain != null) {
+            cache.setCachedAutoGain(TrackId.from(uri), autoGain)
+            _state.value = _state.value.copy(measuredAutoGain = autoGain)
+            if (settingsRepository.settings.value.autoGainEnabled) {
+                _state.value = _state.value.copy(autoGainTrim = autoGain)
+            }
+        }
+        // Echo's delay length is tempo-relative: re-lock it to the new track's tempo. If detection
+        // failed, leave the delay at its last valid length rather than killing a live effect.
+        if (_state.value.echoActive) setEchoDivision(_state.value.echoDivisionBeats)
+    }
+
     /** [startMs]/[startSpeed] bring back a restored session: applied once the player knows
      * the track's real duration (see maybeRestoreTrackState), never auto-playing. */
     fun loadTrack(uri: Uri, displayName: String?, startMs: Long = 0L, startSpeed: Float = 1f) {
@@ -598,58 +629,20 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         analysisJob?.cancel()
         artJob?.cancel()
         analysisJob = viewModelScope.launch {
-            val result = AudioAnalyzer.analyze(getApplication(), uri)
+            // Tempo, key and gain are measured on the first three minutes and arrive (onHead)
+            // before a long track's whole-track waveform is finished; the final result then adds
+            // the waveform. Both paths go through applyAnalysisHead, which is idempotent.
+            val result = AudioAnalyzer.analyze(getApplication(), uri) { head ->
+                viewModelScope.launch { applyAnalysisHead(uri, head.bpm, head.key, head.autoGain) }
+            }
             if (_state.value.uri != uri) return@launch
+            applyAnalysisHead(uri, result?.bpm, result?.key, result?.autoGain)
             _state.value = _state.value.copy(
                 waveformSpanMs = result?.analyzedMs ?: 0L,
                 waveform = result?.waveform,
                 spectral = result?.spectral,
-                analyzedBpm = result?.bpm,
-                bpm = _state.value.userBpm ?: result?.bpm,
-                key = result?.key,
                 isAnalyzing = false,
             )
-            // Stage 9: piggyback the library's BPM cache on this analysis
-            // pass that already runs on every load - deliberately NOT a
-            // proactive full-library background scan (real battery/thermal/
-            // IO spike over hundreds of files); the cache fills in
-            // organically as tracks get played instead. Key detection rides
-            // the same cache-once policy for the same reason.
-            // The effective value, so a DJ's correction is what the library shows.
-            _state.value.bpm?.let { TrackCacheRepository.get(getApplication()).setCachedBpm(TrackId.from(uri), it) }
-            if (result?.key != null) {
-                TrackCacheRepository.get(getApplication()).setCachedKey(TrackId.from(uri), result.key)
-            }
-            // Auto Gain: the measured value is always cached (same
-            // unconditional-cache philosophy as BPM/key above - it's just a
-            // recorded measurement), but only actually APPLIED as a trim
-            // when the setting is on. Unlike BPM/key, this one changes real
-            // on-load deck behavior, so it needs the same settings-gate as
-            // persistLoopsAndCues/persistFx above rather than always taking
-            // effect unconditionally. Applied to [autoGainTrim], NOT [gain] -
-            // the GAIN slider is the DJ's own control and must never move on
-            // its own or silently disagree with what it visibly shows.
-            if (result?.autoGain != null) {
-                TrackCacheRepository.get(getApplication()).setCachedAutoGain(TrackId.from(uri), result.autoGain)
-                _state.value = _state.value.copy(measuredAutoGain = result.autoGain)
-                if (settings.autoGainEnabled) {
-                    _state.value = _state.value.copy(autoGainTrim = result.autoGain)
-                }
-            }
-            // Echo's on/off + division setting persists across track loads
-            // (see field comment), but its sample-domain delay length is
-            // tempo-relative like playbackSpeed - re-lock it to the NEW
-            // track's tempo now that analysis finished, instead of silently
-            // continuing to echo at the old track's spacing. If detection
-            // failed (result?.bpm == null), leave the delay line at its last
-            // valid length rather than snapping to 0 - killing an effect the
-            // DJ deliberately turned on mid-set because analysis hasn't
-            // finished yet would be a worse surprise than a stale-but-
-            // audible delay time; the UI grays out the controls either way
-            // per the bpm-null convention already used for loops.
-            if (_state.value.echoActive) {
-                setEchoDivision(_state.value.echoDivisionBeats)
-            }
         }
 
         artJob = viewModelScope.launch {

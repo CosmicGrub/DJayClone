@@ -7,6 +7,8 @@ import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
@@ -28,6 +30,9 @@ data class AnalysisResult(
     /** How much of the track (from 0) the waveform/spectral buckets cover. */
     val analyzedMs: Long = 0L,
 )
+
+/** Tempo, key and Auto Gain, measured on the first three minutes and available before the whole-track waveform is done. */
+data class AnalysisHead(val bpm: Float?, val key: String?, val autoGain: Float?)
 
 /**
  * Per-bucket relative frequency-band energy, aligned 1:1 with
@@ -56,42 +61,72 @@ data class SpectralWaveform(
  */
 object AudioAnalyzer {
 
-    private const val WAVEFORM_BUCKETS = 300
     private const val ANALYSIS_TIMEOUT_US = 10_000L
 
-    suspend fun analyze(context: Context, uri: Uri): AnalysisResult? = withContext(Dispatchers.Default) {
-        try {
-            decodeToMonoPcm(context, uri) { isActive }?.let { (pcm, sampleRate) ->
-                val waveform = buildWaveform(pcm)
-                val bpm = estimateBpm(pcm, sampleRate)
-                val spectral = buildSpectralWaveform(pcm, sampleRate)
-                val key = KeyDetector.detectKey(pcm, sampleRate)
-                val autoGain = estimateAutoGain(pcm)
-                AnalysisResult(waveform, bpm, spectral, key, autoGain, analyzedMs = pcm.size * 1000L / sampleRate)
+    /** Seconds of audio from the start that BPM, key and gain are measured on. */
+    private const val HEAD_SECONDS = 180
+
+    /** The waveform covers the whole track up to this much; a longer mix is drawn up to here. */
+    private const val MAX_WAVEFORM_SECONDS = 45 * 60
+
+    /** One analysis at a time: each holds up to ~35 MB of PCM, and two decks loading together used to double that. */
+    private val oneAtATime = Semaphore(1)
+
+    /**
+     * Analyses [uri]. A stored result (see [AnalysisStore]) is returned immediately with no decode.
+     * Otherwise the file is decoded once: the waveform and its spectral colouring are built over
+     * the WHOLE track as the audio streams past, while tempo, key and gain are measured on the
+     * first [HEAD_SECONDS] and handed to [onHead] as soon as they are known (for a long track that
+     * is well before the waveform finishes).
+     */
+    suspend fun analyze(context: Context, uri: Uri, onHead: (AnalysisHead) -> Unit = {}): AnalysisResult? =
+        withContext(Dispatchers.Default) {
+            try {
+                oneAtATime.withPermit {
+                    val durationMs = probeDurationMs(context, uri)
+                    val store = AnalysisStore.get(context)
+                    if (durationMs > 0) {
+                        store.get(uri, durationMs)?.let { cached ->
+                            onHead(AnalysisHead(cached.bpm, cached.key, cached.autoGain))
+                            return@withPermit cached
+                        }
+                    }
+                    decodeAndAnalyze(context, uri, { isActive }, onHead)?.also {
+                        if (durationMs > 0) store.put(uri, durationMs, it)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e // a superseded analysis must actually stop
+            } catch (t: Throwable) {
+                null
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e // a superseded analysis must actually stop
-        } catch (t: Throwable) {
-            null
+        }
+
+    private fun probeDurationMs(context: Context, uri: Uri): Long {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/") && f.containsKey(MediaFormat.KEY_DURATION)) {
+                    return f.getLong(MediaFormat.KEY_DURATION) / 1000
+                }
+            }
+            0L
+        } catch (e: Exception) {
+            0L
+        } finally {
+            try { extractor.release() } catch (_: Exception) { }
         }
     }
 
-    /** Growable primitive float buffer: boxing every sample in an ArrayList<Float>
-     * cost ~190 MB for the 3-minute window and could OOM with both decks loading. */
-    private class FloatSink(initial: Int) {
-        var data = FloatArray(initial.coerceAtLeast(1024))
-        var size = 0
-        fun add(v: Float) {
-            if (size == data.size) data = data.copyOf(minOf(data.size.toLong() * 2, Int.MAX_VALUE.toLong() - 8).toInt())
-            data[size++] = v
-        }
-        fun toArray(): FloatArray = data.copyOf(size)
-    }
-
-    /** Returns (mono PCM as normalized floats -1..1, sample rate) or null on failure.
-     * Codec and extractor are always released, cancellation is honoured, and a
-     * decoder that stops making progress ends the pass instead of spinning. */
-    private fun decodeToMonoPcm(context: Context, uri: Uri, alive: () -> Boolean): Pair<FloatArray, Int>? {
+    /**
+     * One streaming pass: decode to mono, feed every sample to the whole-track [WaveformBuilder],
+     * keep only the first [HEAD_SECONDS] in memory for the tempo/key/gain measurements. The codec
+     * and extractor are always released, cancellation is honoured, and a decoder that stops making
+     * progress ends the pass instead of spinning.
+     */
+    private fun decodeAndAnalyze(context: Context, uri: Uri, alive: () -> Boolean, onHead: (AnalysisHead) -> Unit): AnalysisResult? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -122,11 +157,26 @@ object AudioAnalyzer {
                 format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
             if (channelCount < 1) channelCount = 1
 
-            // Cap analysis to the first ~3 minutes of audio - plenty for waveform
-            // shape and BPM estimation, keeps decode time bounded for long files.
-            // (The waveform therefore covers [0, analyzedMs]; the UI scales to that.)
-            val maxSamplesPerChannel = sampleRate * 180
-            val pcmOut = FloatSink(min(maxSamplesPerChannel, 1_000_000))
+            // How many frames to decode in all: the announced length, bounded; if the container
+            // does not announce one, fall back to the head span only (as before).
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
+            val announced = if (durationUs > 0) durationUs * sampleRate / 1_000_000L else 0L
+            val totalFrames = if (announced > 0) minOf(announced, sampleRate.toLong() * MAX_WAVEFORM_SECONDS) else sampleRate.toLong() * HEAD_SECONDS
+            val headCap = minOf(totalFrames, sampleRate.toLong() * HEAD_SECONDS).toInt()
+
+            val builder = WaveformBuilder(totalFrames, sampleRate)
+            val head = FloatArray(headCap)
+            var headSize = 0
+            var headMeasured: AnalysisHead? = null
+            var frames = 0L
+
+            fun measureHead(): AnalysisHead {
+                val pcm = if (headSize == head.size) head else head.copyOf(headSize)
+                val h = AnalysisHead(estimateBpm(pcm, sampleRate), KeyDetector.detectKey(pcm, sampleRate), estimateAutoGain(pcm))
+                headMeasured = h
+                onHead(h)
+                return h
+            }
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
@@ -168,120 +218,34 @@ object AudioAnalyzer {
                         val shortBuf = outputBuffer.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                         val frameCount = shortBuf.remaining() / channelCount
                         for (f in 0 until frameCount) {
+                            if (frames >= totalFrames) { outputDone = true; break }
                             var sum = 0
                             for (ch in 0 until channelCount) sum += shortBuf.get(f * channelCount + ch)
-                            pcmOut.add((sum / channelCount) / 32768f)
+                            val mono = (sum / channelCount) / 32768f
+                            if (headSize < head.size) head[headSize++] = mono
+                            builder.add(mono)
+                            frames++
+                            if (headMeasured == null && headSize == head.size) measureHead()
                         }
                     }
                     c.releaseOutputBuffer(outIndex, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                 }
 
-                if (pcmOut.size >= maxSamplesPerChannel) outputDone = true
                 // ~10 s of no input accepted and no output produced: the decoder is wedged.
                 idleLoops = if (progressed) 0 else idleLoops + 1
                 if (idleLoops > 500) return null
             }
 
-            if (pcmOut.size == 0) return null
-            return pcmOut.toArray() to sampleRate
+            if (frames == 0L) return null
+            val h = headMeasured ?: measureHead()
+            val (waveform, spectral) = builder.result()
+            return AnalysisResult(waveform, h.bpm, spectral, h.key, h.autoGain, analyzedMs = frames * 1000L / sampleRate)
         } finally {
             try { codec?.stop() } catch (_: Exception) { }
             try { codec?.release() } catch (_: Exception) { }
             try { extractor.release() } catch (_: Exception) { }
         }
-    }
-
-    private fun buildWaveform(pcm: FloatArray): FloatArray {
-        val buckets = FloatArray(WAVEFORM_BUCKETS)
-        val perBucket = max(1, pcm.size / WAVEFORM_BUCKETS)
-        for (b in 0 until WAVEFORM_BUCKETS) {
-            val start = b * perBucket
-            val end = min(pcm.size, start + perBucket)
-            if (start >= end) continue
-            var peak = 0f
-            for (i in start until end) peak = max(peak, abs(pcm[i]))
-            buckets[b] = peak.coerceIn(0f, 1f)
-        }
-        return buckets
-    }
-
-    private const val SPECTRAL_FFT_SIZE = 1024 // power of 2; ~23ms window @44.1kHz
-    private const val SPECTRAL_BASS_MAX_HZ = 250f
-    private const val SPECTRAL_TREBLE_MIN_HZ = 4000f
-
-    /**
-     * Per-bucket bass/mid/treble split, aligned 1:1 with [buildWaveform]'s
-     * buckets - the spectral-coloring counterpart to that amplitude pass,
-     * reusing the exact same decoded `pcm` (no second decode).
-     *
-     * One [SPECTRAL_FFT_SIZE]-point FFT per bucket, taken from a window
-     * centered in that bucket, not the whole bucket - each bucket already
-     * spans a genre-typical ~0.3-0.6s of a 3-minute track, and spectral
-     * balance doesn't usually shift meaningfully faster than that, so a
-     * single representative window is enough. 300 buckets x one 1024-point
-     * FFT each is cheap - well under the cost of the BPM autocorrelation
-     * pass this same function already runs alongside.
-     */
-    private fun buildSpectralWaveform(pcm: FloatArray, sampleRateHz: Int): SpectralWaveform {
-        val bass = FloatArray(WAVEFORM_BUCKETS)
-        val mid = FloatArray(WAVEFORM_BUCKETS)
-        val treble = FloatArray(WAVEFORM_BUCKETS)
-        val perBucket = max(1, pcm.size / WAVEFORM_BUCKETS)
-
-        val re = FloatArray(SPECTRAL_FFT_SIZE)
-        val im = FloatArray(SPECTRAL_FFT_SIZE)
-
-        for (b in 0 until WAVEFORM_BUCKETS) {
-            val bucketStart = b * perBucket
-            val bucketEnd = min(pcm.size, bucketStart + perBucket)
-            if (bucketStart >= bucketEnd) {
-                mid[b] = 1f // no data - neutral mid-weighted rather than (0,0,0), which blends to black
-                continue
-            }
-
-            val windowStart = ((bucketStart + bucketEnd) / 2 - SPECTRAL_FFT_SIZE / 2)
-                .coerceIn(0, max(0, pcm.size - SPECTRAL_FFT_SIZE))
-
-            for (i in 0 until SPECTRAL_FFT_SIZE) {
-                val sampleIdx = windowStart + i
-                val sample = if (sampleIdx < pcm.size) pcm[sampleIdx] else 0f
-                // Hann window - standard practice before an FFT meant to read
-                // band energy, not just find peaks: without it, the window's
-                // own hard edges leak energy across bins and smear the split.
-                val hann = 0.5f * (1f - kotlin.math.cos(2.0 * Math.PI * i / (SPECTRAL_FFT_SIZE - 1)).toFloat())
-                re[i] = sample * hann
-                im[i] = 0f
-            }
-
-            Fft.transform(re, im)
-
-            var bassEnergy = 0f
-            var midEnergy = 0f
-            var trebleEnergy = 0f
-            // Bin 0 is DC; only the first half is meaningful for a real
-            // (non-complex) input signal - the second half mirrors it.
-            for (k in 1 until SPECTRAL_FFT_SIZE / 2) {
-                val freqHz = k.toFloat() * sampleRateHz / SPECTRAL_FFT_SIZE
-                val magnitude = kotlin.math.sqrt(re[k] * re[k] + im[k] * im[k])
-                when {
-                    freqHz < SPECTRAL_BASS_MAX_HZ -> bassEnergy += magnitude
-                    freqHz < SPECTRAL_TREBLE_MIN_HZ -> midEnergy += magnitude
-                    else -> trebleEnergy += magnitude
-                }
-            }
-
-            val total = bassEnergy + midEnergy + trebleEnergy
-            if (total > 1e-6f) {
-                bass[b] = bassEnergy / total
-                mid[b] = midEnergy / total
-                treble[b] = trebleEnergy / total
-            } else {
-                mid[b] = 1f // near-silence - neutral rather than black
-            }
-        }
-
-        return SpectralWaveform(bass, mid, treble)
     }
 
     /**

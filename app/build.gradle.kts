@@ -27,8 +27,8 @@ android {
         applicationId = "com.oblivion.djayclone"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.19.0" // Stages 1-10c complete: playback, mixing, BPM sync,
+        versionCode = 24
+        versionName = "0.20.0" // Stages 1-10c complete: playback, mixing, BPM sync,
         // cue/loop/hot-cues, live-mix recording + export, filter/echo FX,
         // adjustable settings, track library, adaptive tablet/foldable
         // layout including the TableTop posture-aware arrangement (the one

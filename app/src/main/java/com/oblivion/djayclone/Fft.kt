@@ -1,17 +1,39 @@
 package com.oblivion.djayclone
 
+import java.util.concurrent.ConcurrentHashMap
+
 /**
  * Small, dependency-free radix-2 Cooley-Tukey FFT - public-domain algorithm,
  * pure Kotlin, no NDK/JNI, no external library. Transforms `re`/`im` in
  * place; both must share a power-of-2 length.
  *
- * Shared utility rather than something private to one feature: any future
- * real frequency-domain analysis off this app's already-decoded PCM (the
- * waveform's spectral coloring today; harmonic key detection would need the
- * same primitive later) should call this one implementation, not grow a
- * second copy.
+ * Shared utility rather than something private to one feature: the spectral
+ * waveform, the key detector and anything later that works on decoded PCM
+ * call this one implementation.
+ *
+ * The twiddle factors (cos/sin of -2*pi*k/n) are computed once per size and
+ * cached. Computing them inside the butterfly loop meant about a million
+ * double-precision cos/sin calls per 65,536-point transform, which dominated
+ * key detection (60 such transforms per track); the table makes that cost
+ * disappear and the values are bit-identical to the old per-call ones.
  */
 object Fft {
+    private class Twiddles(val cos: FloatArray, val sin: FloatArray)
+
+    private val cache = ConcurrentHashMap<Int, Twiddles>()
+
+    private fun twiddles(n: Int): Twiddles = cache.getOrPut(n) {
+        val half = n / 2
+        val c = FloatArray(half)
+        val s = FloatArray(half)
+        val step = -2.0 * Math.PI / n
+        for (k in 0 until half) {
+            c[k] = kotlin.math.cos(step * k).toFloat()
+            s[k] = kotlin.math.sin(step * k).toFloat()
+        }
+        Twiddles(c, s)
+    }
+
     fun transform(re: FloatArray, im: FloatArray) {
         val n = re.size
         require(n == im.size) { "re/im length mismatch: ${re.size} vs ${im.size}" }
@@ -33,18 +55,18 @@ object Fft {
             }
         }
 
+        val tw = twiddles(n)
         // Iterative Cooley-Tukey butterflies, doubling the sub-transform
         // length each pass until it covers the whole array.
         var len = 2
         while (len <= n) {
             val half = len / 2
-            val angleStep = -2.0 * Math.PI / len
+            val stride = n / len
             var start = 0
             while (start < n) {
                 for (k in 0 until half) {
-                    val angle = angleStep * k
-                    val wr = kotlin.math.cos(angle).toFloat()
-                    val wi = kotlin.math.sin(angle).toFloat()
+                    val wr = tw.cos[k * stride]
+                    val wi = tw.sin[k * stride]
                     val evenIdx = start + k
                     val oddIdx = start + k + half
                     val tr = re[oddIdx] * wr - im[oddIdx] * wi
@@ -59,4 +81,11 @@ object Fft {
             len = len shl 1
         }
     }
+
+    /** A Hann window of [size] points, computed once per size. */
+    fun hann(size: Int): FloatArray = hannCache.getOrPut(size) {
+        FloatArray(size) { i -> 0.5f * (1f - kotlin.math.cos(2.0 * Math.PI * i / (size - 1)).toFloat()) }
+    }
+
+    private val hannCache = ConcurrentHashMap<Int, FloatArray>()
 }

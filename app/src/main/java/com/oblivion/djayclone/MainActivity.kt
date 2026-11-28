@@ -1960,7 +1960,7 @@ private fun DeckBpmKeyRow(state: DeckUiState, deck: DeckViewModel, accent: Color
     Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = when {
-                state.isAnalyzing -> "Analyzing…"
+                state.isAnalyzing && state.bpm == null -> "Analyzing…"
                 state.bpm != null -> {
                     val effective = state.bpm * state.playbackSpeed
                     val base = "%.1f BPM  ·  %.2f%%".format(effective, state.playbackSpeed * 100)
@@ -1980,7 +1980,7 @@ private fun DeckBpmKeyRow(state: DeckUiState, deck: DeckViewModel, accent: Color
             // the way out when detection failed and shows "-- BPM".
             modifier = Modifier
                 .weight(1f)
-                .clickable(enabled = !state.isAnalyzing && !state.isLocked, onClickLabel = "Edit BPM", role = Role.Button) { showBpmDialog = true }
+                .clickable(enabled = (state.bpm != null || !state.isAnalyzing) && !state.isLocked, onClickLabel = "Edit BPM", role = Role.Button) { showBpmDialog = true }
         )
         KeyLockToggle(enabled = state.keyLockEnabled, accent = accent, locked = state.isLocked, onToggle = { deck.setKeyLock(!state.keyLockEnabled) })
     }

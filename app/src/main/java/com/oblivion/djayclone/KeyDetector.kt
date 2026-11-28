@@ -119,6 +119,18 @@ object KeyDetector {
         val perBucket = max(1, pcm.size / CHROMA_WINDOWS)
         val re = FloatArray(FFT_SIZE)
         val im = FloatArray(FFT_SIZE)
+        val hann = Fft.hann(FFT_SIZE)
+        // Pitch class of every FFT bin, worked out once: the logarithm per bin per window
+        // used to be repeated 60 times over for identical answers.
+        val pcOfBin = IntArray(FFT_SIZE / 2) { k ->
+            if (k == 0) -1 else {
+                val freqHz = k.toFloat() * sampleRateHz / FFT_SIZE
+                if (freqHz < MIN_HZ || freqHz > MAX_HZ) -1 else {
+                    val semitonesFromA4 = 12.0 * ln(freqHz / 440.0) / ln(2.0)
+                    ((Math.round(semitonesFromA4).toInt() + 9) % 12 + 12) % 12
+                }
+            }
+        }
 
         for (b in 0 until CHROMA_WINDOWS) {
             val bucketStart = b * perBucket
@@ -134,24 +146,17 @@ object KeyDetector {
                 // key estimate reads accumulated band energy, not just
                 // peaks, so the window's own hard edges must not leak
                 // energy across bins.
-                val hann = 0.5f * (1f - cos(2.0 * Math.PI * i / (FFT_SIZE - 1)).toFloat())
-                re[i] = sample * hann
+                re[i] = sample * hann[i]
                 im[i] = 0f
             }
             Fft.transform(re, im)
 
             for (k in 1 until FFT_SIZE / 2) {
-                val freqHz = k.toFloat() * sampleRateHz / FFT_SIZE
-                if (freqHz < MIN_HZ || freqHz > MAX_HZ) continue
-                val magnitude = sqrt(re[k] * re[k] + im[k] * im[k])
-                // Pitch class relative to A4=440Hz (pc 9 = A in the C=0
-                // convention used throughout this file), rounded to the
-                // nearest semitone. Safe (always-non-negative) modulo since
-                // pcRaw can go negative for freqHz < 440Hz.
-                val semitonesFromA4 = 12.0 * ln(freqHz / 440.0) / ln(2.0)
-                val pcRaw = Math.round(semitonesFromA4).toInt() + 9
-                val pc = ((pcRaw % 12) + 12) % 12
-                chroma[pc] += magnitude
+                val pc = pcOfBin[k]
+                if (pc < 0) continue
+                // Pitch class relative to A4=440Hz (pc 9 = A in the C=0 convention used
+                // throughout this file), rounded to the nearest semitone (see pcOfBin).
+                chroma[pc] += sqrt(re[k] * re[k] + im[k] * im[k])
             }
         }
         return chroma

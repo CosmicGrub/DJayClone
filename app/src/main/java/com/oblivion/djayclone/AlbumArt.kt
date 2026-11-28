@@ -38,7 +38,7 @@ fun decodeBoundedBitmap(bytes: ByteArray, maxPx: Int = 768): Bitmap? {
     val longSide = maxOf(bounds.outWidth, bounds.outHeight)
     if (longSide <= 0) return null
     var sample = 1
-    while (longSide / (sample * 2) >= maxPx) sample *= 2
+    while (longSide / sample > maxPx) sample *= 2
     return try {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     } catch (_: OutOfMemoryError) {

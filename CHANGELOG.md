@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.20.0](https://github.com/CosmicGrub/DJayClone/releases/tag/v0.20.0) - 2026-11-27
+
+**Analysis speed and the whole-track waveform.**
+
+- **The waveform covers the whole track** (up to 45 minutes), not just the first 3 minutes, so long tracks and mixes can be read and seeked end to end. Tempo, key and Auto Gain are still measured on the first 3 minutes and appear before a long waveform has finished drawing.
+- **A track you have analysed before loads instantly.** The waveform, colouring, BPM, key and gain are saved per track (in the app's cache) and reused when the file's length still matches.
+- **Much cheaper analysis.** The FFT now uses precomputed twiddle tables instead of computing about a million sines and cosines per transform, and key detection computes each bin's note once.
+- **Less memory.** The decoder keeps only the first three minutes of audio in memory while the waveform is built as the audio streams past, and only one analysis runs at a time, so loading both decks together no longer doubles the peak.
+- Oversized cover art is now really decoded down to the intended size.
+- Verified on an Android 14 emulator with an 8-minute track: full waveform, BPM 120.1 on a 120 BPM file, cached result written.
+
 ## [v0.19.0](https://github.com/CosmicGrub/DJayClone/releases/tag/v0.19.0) - 2026-11-07
 
 **Set safety release: the app no longer ends a set, forgets it, or drifts under the OS.** Findings from the full audit (docs/app-audit.md), A1 to A10 plus the release-engineering work.
